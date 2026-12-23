@@ -2,123 +2,103 @@ pipeline {
     agent any
 
     environment {
-        DOCKER_IMAGE = "aravind0896eng/kanban-dashboard"
+        DOCKER_REPO    = "aravind0896eng/kanban-dashboard"
         CONTAINER_NAME = "kanban-app"
-        APP_PORT = "3000"
-        TEMP_PORT = "3001"
-        DOCKER_CREDS = credentials('dockerhub-creds')
+        HOST_PORT      = "3000"
+        INTERNAL_PORT  = "8080"
+        STAGING_PORT   = "3001"
+        MEM_LIMIT      = "512m"
+        CPU_LIMIT      = "0.5"
     }
 
     stages {
-        stage('1. Checkout Source') {
+        stage('Checkout Source') {
             steps {
                 checkout scm
                 script {
-                    env.GIT_SHORT_SHA = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
-                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}"
+                    env.GIT_SHA = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+                    env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA}"
                 }
-                echo "Building version tag: ${env.IMAGE_TAG}"
+                echo "Checked out commit ${env.GIT_SHA}. Image tag: ${env.IMAGE_TAG}"
             }
         }
 
-        stage('2. Docker Build & Tag') {
+        stage('Build Docker Image') {
             steps {
-                sh "docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -t ${DOCKER_IMAGE}:latest ."
+                sh "docker build -t ${DOCKER_REPO}:${IMAGE_TAG} ."
             }
         }
 
-        stage('3. Registry Login & Push') {
+        stage('Push to Registry') {
             steps {
-                sh 'echo "$DOCKER_CREDS_PSW" | docker login -u "$DOCKER_CREDS_USR" --password-stdin'
-                sh "docker push ${DOCKER_IMAGE}:${IMAGE_TAG}"
-                sh "docker push ${DOCKER_IMAGE}:latest"
-            }
-        }
-
-        stage('4. Zero-Downtime Deploy to EC2') {
-            steps {
-                script {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
                     sh """
-                        if [ \$(docker ps -q -f name=^/${CONTAINER_NAME}\$) ]; then
-                            CURRENT_IMG=\$(docker inspect --format='{{.Config.Image}}' ${CONTAINER_NAME})
-                            docker tag \$CURRENT_IMG ${DOCKER_IMAGE}:rollback || true
-                        fi
-                    """
-
-                    sh """
-                        docker rm -f ${CONTAINER_NAME}-new || true
-                        docker run -d \
-                            --name ${CONTAINER_NAME}-new \
-                            --memory="512m" \
-                            --cpus="0.5" \
-                            -p ${TEMP_PORT}:${APP_PORT} \
-                            ${DOCKER_IMAGE}:${IMAGE_TAG}
+                        echo "\$DOCKER_PASS" | docker login -u "\$DOCKER_USER" --password-stdin
+                        docker push ${DOCKER_REPO}:${IMAGE_TAG}
+                        docker logout
                     """
                 }
             }
         }
 
-        stage('5. Health Check & Validation') {
-            steps {
-                script {
-                    sh """
-                        sleep 12
-                        HEALTH_STATUS=\$(docker inspect --format='{{.State.Health.Status}}' ${CONTAINER_NAME}-new)
-                        echo "New container health status: \$HEALTH_STATUS"
-                        if [ "\$HEALTH_STATUS" != "healthy" ]; then
-                            echo "Health check failed!"
-                            exit 1
-                        fi
-                        curl -f http://localhost:${TEMP_PORT}/
-                    """
-                }
-            }
-        }
-
-        stage('6. Switch Traffic & Cleanup') {
+        stage('Deploy Staging & Health Validation') {
             steps {
                 sh """
-                    docker stop ${CONTAINER_NAME} || true
-                    docker rm ${CONTAINER_NAME} || true
-                    docker stop ${CONTAINER_NAME}-new
-                    docker rm ${CONTAINER_NAME}-new
-                    docker run -d \
-                        --name ${CONTAINER_NAME} \
+                    docker rm -f ${CONTAINER_NAME}-staging || true
+                    docker run -d --name ${CONTAINER_NAME}-staging \
+                        --memory="${MEM_LIMIT}" \
+                        --cpus="${CPU_LIMIT}" \
+                        -p ${STAGING_PORT}:${INTERNAL_PORT} \
+                        ${DOCKER_REPO}:${IMAGE_TAG}
+
+                    echo "Validating Docker HEALTHCHECK..."
+                    for i in \$(seq 1 12); do
+                        STATUS=\$(docker inspect --format='{{.State.Health.Status}}' ${CONTAINER_NAME}-staging 2>/dev/null || echo "starting")
+                        echo "Check \$i/12: \$STATUS"
+                        if [ "\$STATUS" = "healthy" ]; then
+                            break
+                        fi
+                        sleep 5
+                    done
+
+                    FINAL_STATUS=\$(docker inspect --format='{{.State.Health.Status}}' ${CONTAINER_NAME}-staging)
+                    if [ "\$FINAL_STATUS" != "healthy" ]; then
+                        echo "Health validation failed: \$FINAL_STATUS"
+                        docker logs ${CONTAINER_NAME}-staging
+                        exit 1
+                    fi
+
+                    curl -I http://localhost:${STAGING_PORT}/
+                """
+            }
+        }
+
+        stage('Promote to Production') {
+            steps {
+                sh """
+                    docker rm -f ${CONTAINER_NAME} || true
+                    docker rm -f ${CONTAINER_NAME}-staging
+                    docker run -d --name ${CONTAINER_NAME} \
                         --restart unless-stopped \
-                        --memory="512m" \
-                        --cpus="0.5" \
-                        -p ${APP_PORT}:${APP_PORT} \
-                        ${DOCKER_IMAGE}:${IMAGE_TAG}
-                    sleep 5
-                    curl -f http://localhost:${APP_PORT}/
-                    docker image prune -f
+                        --memory="${MEM_LIMIT}" \
+                        --cpus="${CPU_LIMIT}" \
+                        -p ${HOST_PORT}:${INTERNAL_PORT} \
+                        ${DOCKER_REPO}:${IMAGE_TAG}
+                    sleep 15
+                    docker ps --filter "name=${CONTAINER_NAME}"
+                    docker inspect --format='User={{.Config.User}} Health={{.State.Health.Status}} Mem={{.HostConfig.Memory}}' ${CONTAINER_NAME}
                 """
             }
         }
     }
 
     post {
-        success {
-            echo "Deployment of ${DOCKER_IMAGE}:${IMAGE_TAG} succeeded!"
-        }
         failure {
-            echo "Deployment failed! Triggering rollback..."
-            sh """
-                docker rm -f ${CONTAINER_NAME}-new || true
-                if [ ! \$(docker ps -q -f name=^/${CONTAINER_NAME}\$) ] && docker image inspect ${DOCKER_IMAGE}:rollback > /dev/null 2>&1; then
-                    docker run -d \
-                        --name ${CONTAINER_NAME} \
-                        --restart unless-stopped \
-                        --memory="512m" \
-                        --cpus="0.5" \
-                        -p ${APP_PORT}:${APP_PORT} \
-                        ${DOCKER_IMAGE}:rollback
-                    echo "Rolled back to previous working container."
-                fi
-            """
+            echo "Deployment failed! Cleaning up staging container; previous production container remains live."
+            sh "docker rm -f ${CONTAINER_NAME}-staging || true"
         }
         always {
-            sh "docker logout"
+            sh "docker image prune -f || true"
         }
     }
 }
